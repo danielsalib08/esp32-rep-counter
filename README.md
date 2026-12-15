@@ -2,7 +2,7 @@
 
 A wearable device that counts exercise reps, rejects fake movements, and detects fatigue by tracking how much each rep slows down. Built from scratch on an ESP32 by an engineering student with zero prior microcontroller experience.
 
-> **Demo video:** _add your TikTok/YouTube link here_
+> **Follow the build on TikTok:** https://www.tiktok.com/@salib.sculpts
 
 ## Features
 
