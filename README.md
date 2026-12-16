@@ -1,41 +1,68 @@
 # ESP32 Wearable Rep Counter
 
-A wearable device that counts exercise reps, rejects fake movements, and detects fatigue by tracking how much each rep slows down. Built from scratch on an ESP32 by an engineering student with zero prior microcontroller experience.
+A wearable device that counts exercise reps across five exercise types, rejects movements that don't match the selected exercise, ends sets on its own, and tracks fatigue by how much each rep slows down. Built from scratch on an ESP32 by an engineering student with zero prior microcontroller experience, then redesigned from recorded sensor data.
 
 ![ESP32 rep counter prototype running on a power bank](IMG_8199.jpeg)
 
 > **Follow the build on TikTok:** https://www.tiktok.com/@salib.sculpts
 
-## Features
+## Features (v9.1)
 
-- **Automatic rep counting** from a forearm-mounted motion sensor
-- **Fatigue detection:** times every rep, compares it to the first rep of the set, and flags **TIRED** at 20% slower
-- **Shake rejection (gravity gating):** ignores jerks and shakes in any direction
-- **Auto-calibration:** learns its own thresholds, so it adapts to different users and mounting positions
-- **Start/stop sessions** with a 1.5 s grace period, shown on a built-in OLED screen (READY, REPS, TIRED, DONE)
-- **Runs on battery** from a USB power bank, no computer needed
+- **Five exercise modes:** curl, tricep extension, lateral raise, row, shoulder press (hold the button to switch)
+- **Movement-direction detection:** combines all three accelerometer axes into one signal along the direction the arm actually moves, so no axis has to be chosen and it works whether the rest position is at the start, end, or middle of a rep
+- **Exercise signatures:** each mode only accepts reps whose total 3D movement fits that exercise; a curl-like drop (1.9 g) during a press set (0.4 to 0.5 g reps) is rejected
+- **Auto-end:** the set closes 8 seconds after the last rep, no stop button needed
+- **Smart start:** waits until the arm is held still (HOLD, then GO) and learns the rest position
+- **Shake rejection (gravity gating)** and **rhythm check** that removes a final "rep" that came much sooner or later than the set's pace
+- **Fatigue detection:** times each rep against the first rep and shows TIRED at 20% slower
 
 ## Results
 
 | Test | Result |
 |---|---|
-| 10 controlled curls, no weight | 10/10 |
-| 10 curls with a gallon jug | 10/10 |
-| Side-to-side and up-and-down shaking | 0 false reps |
-| Steady-pace set | 10/10, rep time within 2% of baseline |
-| 5 normal reps, then 5 deliberately slow | Flagged TIRED as reps slowed; final rep 68% slower |
-| Curling the jug to real fatigue | Flagged TIRED at rep 10 of 13; final rep 44% slower |
+| Curls, tricep extensions, lateral raises, rows, presses (5 reps each, simulated on recordings) | All counted correctly on 19 clean recordings |
+| Press set ending with a curl-like weight drop (on device) | 5/5, drop rejected, set auto-ended |
+| Curls, rest, then stop (on device) | 5/5 |
+| Rows with auto-end (on device) | 5/5 |
+| Hard shaking in every direction | 0 false reps |
+| Curling a weighted jug to real fatigue (v5) | Flagged TIRED at rep 10 of 13 |
+
+## How it was designed: data first
+
+Early versions only watched one axis and were tuned by hand. To support more exercises, I built a recording pipeline and let the data drive each change:
+
+1. **Record:** `tools/axis_explorer.ino` streams raw accelerometer and gyroscope data; `tools/rep_logger.py` saves it to CSV on the computer.
+2. **Analyze:** `tools/analyze.py` reports each signal's swing and how many reps a detector would find.
+3. **Simulate:** each new detection idea was run against every recording before being flashed to the board.
+4. **Verify on device:** later firmware streams its own state (reps, rejections) so wrong counts can be replayed and traced.
+
+What the data showed across six exercises:
+
+| Exercise | Main signal | Swing per rep | Total movement per rep |
+|---|---|---|---|
+| Bicep / hammer curl | x-axis tilt | 0.8 to 1.45 g | 0.79 to 1.41 g |
+| Tricep extension | y-axis tilt | 1.27 to 1.57 g | 0.73 to 1.27 g |
+| Lateral raise | x-axis tilt | 0.60 to 0.71 g | 0.71 to 0.80 g |
+| Bent-over row | x-axis | 0.30 to 0.59 g | 0.24 to 0.62 g |
+| Shoulder press | y-axis | 0.25 to 0.67 g | 0.24 to 0.52 g |
+
+Bugs found by replaying recordings, and their fixes:
+
+- **Double count on the first rep:** a small axis finished a "rep" halfway through a curl. Fix: only the dominant movement may count, later replaced by movement-direction projection.
+- **Missed first rep on presses and rows:** the detector assumed reps start by moving "up". Fix: the rep direction is learned from the first real movement away from rest.
+- **Extra rep when reaching for the stop button:** fixed with auto-end plus a two-way rhythm check.
+- **Curl-like drop counted during a press set:** the drop looked press-sized along the press direction (0.65 g) but was 1.94 g of total movement. Fix: exercise signatures use total 3D movement.
 
 ## How it works
 
-The firmware runs a signal processing loop at about 50 Hz:
-
-1. **Sense:** reads acceleration from an MPU-6500 over I2C and converts it to units of gravity (g).
-2. **Shake check:** during a real curl the arm rotates, so total acceleration stays near 1 g. If it differs from 1 g by more than 0.9 g, counting pauses for 0.5 s. The 0.9 g limit was chosen from measured data: fast real curls peaked near 0.8 g, shakes near 1.2 g.
-3. **Filter:** an exponential moving average (factor 0.1) smooths out noise.
-4. **Auto-calibrate:** tracks the signal's low and high points (old extremes fade over time) and sets detection lines at 40% and 70% of that range.
-5. **Detect:** a rep counts when the signal rises above the upper line and falls back below the lower line (hysteresis), with a minimum 0.5 g range, 0.8 s between reps, and 0.3 s from top to bottom.
-6. **Time and display:** each rep is timed from when the arm leaves the bottom until it returns. Slowdown = (rep time − first rep time) / first rep time.
+1. **Sense:** reads the MPU-6500 accelerometer over I2C at about 50 Hz and converts to g.
+2. **Shake check:** during real reps total acceleration stays near 1 g; if it differs by more than 0.9 g, counting pauses for 0.5 s.
+3. **Filter:** exponential moving average (factor 0.1) on all three axes.
+4. **Start:** after the button is tapped, waits for stillness, then stores the rest position.
+5. **Project:** finds the direction from rest to the farthest point of the first rep and projects the motion onto it, giving one signal.
+6. **Detect:** adaptive high/low lines (70% / 40% of the learned range, minimum 0.18 g) with hysteresis and timing checks (0.8 s between reps, 0.3 s top to bottom).
+7. **Classify:** accepts a rep only if its total 3D movement from rest fits the selected exercise.
+8. **End and display:** auto-ends 8 s after the last rep; OLED shows mode, count, rep time, and slowdown.
 
 ## Hardware
 
@@ -60,8 +87,8 @@ The firmware runs a signal processing loop at about 50 Hz:
 
 1. Install the [Arduino IDE](https://www.arduino.cc/en/software) and the **esp32 by Espressif Systems** board package.
 2. In Library Manager, install **Adafruit SSD1306** and **Adafruit GFX Library**.
-3. Open `rep_counter_v5/rep_counter_v5.ino`, select **ESP32 Dev Module** and your COM port, and upload.
-4. Strap the sensor to your forearm, press the button to start, and curl.
+3. Open `rep_counter_v9_1/rep_counter_v9_1.ino`, select **ESP32 Dev Module** and your COM port, and upload.
+4. Hold the button to pick an exercise, tap to start, hold still until GO, and lift.
 
 ## Version history
 
@@ -72,16 +99,20 @@ The firmware runs a signal processing loop at about 50 Hz:
 | v3 | Auto-calibrating thresholds |
 | v4 | Start/stop sessions and gravity-gated shake rejection |
 | v5 | Rep timing and fatigue detection |
+| v6 | Auto-axis selection, tuned from recordings of six exercises |
+| v7 | Wait-for-stillness start, direction-independent detection |
+| v8 | Movement-direction projection (all three axes as one signal) |
+| v9.1 | Exercise modes with total-movement signatures, auto-end, two-way rhythm check |
 
 ## Limitations
 
-- Measures rep **time**, not true bar velocity.
-- Tuned for bicep curls with the sensor on the forearm.
-- Breadboard wiring can loosen when worn; a soldered build is next.
+- Curl and extension modes currently overlap in movement size, so they cannot tell those two apart yet.
+- Measures rep time, not true bar velocity.
+- Breadboard wiring loosens during exercise; a soldered build is next.
 
 ## Roadmap
 
-- Selectable exercise modes (press, row, and more)
-- Bluetooth connection to a phone app
-- Soldered prototype units for outside testers
-- Custom PCB and enclosure
+- Use the gyroscope to separate similar exercises (curl vs. extension)
+- Bluetooth connection to a phone app and workout logger
+- Bar-velocity estimation for velocity-based training
+- Soldered prototype units for outside testers, then a custom PCB
