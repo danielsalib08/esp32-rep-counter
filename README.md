@@ -14,6 +14,7 @@ A wrist-worn device that counts exercise reps across five exercise types, reject
 |---|---|
 | Counting firmware | **v16**: all 5 modes count their own exercise 5/5 and reject the wrong ones, worn on the watch side of the wrist |
 | Bluetooth firmware | **v17** = v16 + BLE. Confirmed on device: reps show up live on the phone |
+| Hands-free workouts | **v18** + app: hit Start and the watch runs the whole plan (exercise, reps, rest, next exercise, end). Replay-tested on the saved recordings; on-device test next |
 | Phone app v1 | Live reps, rest timer, set log. Confirmed working on iPhone in Bluefy |
 | Phone app v2 | Full app (setup, 82-exercise library, splits, workout flow, progress). Built and tested in a desktop browser, phone test next |
 | Soldered build | Moving from breadboard to an Adafruit ESP32 Feather V2 with a LiPo battery (`firmware/feather/`) |
@@ -22,14 +23,15 @@ A wrist-worn device that counts exercise reps across five exercise types, reject
 
 | Folder | What's in it |
 |---|---|
-| `firmware/rep_counter_vNN/` | Every firmware version for the breadboard ESP32 dev board (v5, v9.1, v10 to v17). **Latest: `rep_counter_v17`** |
-| `firmware/feather/` | Same firmware with pins changed for the Adafruit ESP32 Feather V2 (soldered build). **Latest: `rep_counter_v17_feather`** |
+| `firmware/rep_counter_vNN/` | Every firmware version for the breadboard ESP32 dev board (v5, v9.1, v10 to v18). **Latest: `rep_counter_v18`** |
+| `firmware/feather/` | Same firmware with pins changed for the Adafruit ESP32 Feather V2 (soldered build). **Latest: `rep_counter_v18_feather`** |
 | `app/` | The phone web app (`index.html`, `style.css`, `exercises.js`, `app.js`), hosted with GitHub Pages |
 | `tools/` | `axis_explorer.ino` (raw data streamer), `rep_logger.py` (saves serial data to CSV), `analyze.py` (signal stats) |
 | `tools/sim/` | `sim.py` replays any firmware setting on the saved recordings; `matrix.py` prints the count for every recording in every mode |
+| `tools/sim/firmware_replay/` | Compiles the real `.ino` on a computer with fake hardware and plays recordings through it (whole hands-free workouts, false-set checks) |
 | `data/` | `all_recordings.csv` (every recorded set, about 52k samples) and `recordings_summary.csv` |
 
-## Device features (v17)
+## Device features (v18)
 
 - **Five exercise modes:** curl, tricep extension, lateral raise, row, shoulder press (hold the button to switch)
 - **Movement-direction detection:** combines all three accelerometer axes into one signal along the direction the arm actually moves, so no axis has to be chosen
@@ -40,6 +42,7 @@ A wrist-worn device that counts exercise reps across five exercise types, reject
 - **Shake rejection (gravity gating)** and a **rhythm check** that removes a final "rep" that came much sooner or later than the set's pace
 - **Fatigue detection:** times each rep against the first rep and shows TIRED at 20% slower
 - **Bluetooth (v17):** shows up as `RepCounter` and sends one short text line whenever something changes (see below)
+- **Hands-free workouts (v18):** the app sends the plan, then the watch shows the exercise, set X of Y, weight and live reps; ends the set 8 s after the last rep; counts down rest from that last rep (longer for compounds); waits until you hold still in your start position and actually lift before the next set starts (moving around between sets just re-arms it, a single stray "rep" is thrown away); switches mode for the next exercise by itself; shows WORKOUT DONE at the end. It remembers every set, so the phone can stay locked in a pocket and catch up after. Buttons are optional: tap = end set / skip rest, hold = next exercise
 
 ## Results
 
@@ -116,11 +119,15 @@ What the data showed later (v11 to v16):
 | ROW | 0.15 to 0.80 | -1.2 to -0.60 | any |
 | PRESS | 0.15 to 0.65 | 0.30 to 1.3 | any |
 
-### Bluetooth format (v17)
+### Bluetooth format (v17, v18)
 
 - Device name `RepCounter`, service `7a1e0001-5e9c-4b8a-9d3f-2c6b8e4f1a01`, notify characteristic `7a1e0002-5e9c-4b8a-9d3f-2c6b8e4f1a01`
 - Each message is one line: `state,set,mode,reps,tired,lastRepSec,slowdownPct,rejected,ms`, for example `REPS,3,CURL,7,0,1.42,12,0,183250`
 - `state` is READY, HOLD, GO, REPS, TIRED or DONE. Messages are only sent when something changes (new rep, mode change, set start or end)
+- v18, during a hands-free workout: 4 more fields `,ex,setInEx,restLeft,planId`, `set` = sets done in the workout, and states WAIT (waiting for your set), NEXT (moved to the next exercise), END (workout over)
+- v18 write characteristic `7a1e0003-5e9c-4b8a-9d3f-2c6b8e4f1a01` (phone to watch), one command per write:
+  - `P,<count>,<planId>` new plan (same id as the running one keeps progress), `E,<i>,<C/X/R/W/P/H>,<sets>,<restSec>,<goalReps>,<weight>`, `N,<i>,<name>`
+  - `G` start, `J,<i>` jump to exercise i, `X` stop, `L` send every saved set as `LOG,planId,k,ex,reps,slow,restTaken,endMs,nowMs` then `LOGEND,planId,count`, `?` send the state
 - Test it without the app: nRF Connect, connect to RepCounter, tap the subscribe icon on the characteristic
 
 ## Phone app
@@ -152,6 +159,7 @@ A single web page that talks to the device with Web Bluetooth. All data stays on
 | v1 | Connect to the watch, live reps / state / TIRED, rest timer, today's set log, copy as CSV |
 | Phase 2 | Weight + goal reps per exercise, edit sets, progress table, "go heavier" tip, full history export |
 | v2 | Setup flow, exercise library, splits, full workout flow, progress dashboard, themes |
+| v2.1 | Hands-free: Start sends the plan to the watch (v18), sets save themselves, the phone follows the watch, missed sets sync after a reconnect |
 
 ## Hardware
 
@@ -190,7 +198,7 @@ GPIO 2 is avoided on the Feather because it powers the NeoPixel / STEMMA port.
 
 1. Install the [Arduino IDE](https://www.arduino.cc/en/software) and the **esp32 by Espressif Systems** board package (version 4.0 or newer for v17's Bluetooth).
 2. In Library Manager, install **Adafruit SSD1306** and **Adafruit GFX Library**.
-3. Open `firmware/rep_counter_v17/rep_counter_v17.ino` (or `firmware/feather/rep_counter_v17_feather/` for the Feather), select your board and COM port, and upload. If it says "Sketch too big", pick Tools > Partition Scheme > Huge APP.
+3. Open `firmware/rep_counter_v18/rep_counter_v18.ino` (or `firmware/feather/rep_counter_v18_feather/` for the Feather), select your board and COM port, and upload. If it says "Sketch too big", pick Tools > Partition Scheme > Huge APP.
 4. Wear it like a watch (or set `WATCH_SIDE = false` for palm side). Hold the button to pick an exercise, get in the start position, tap to start, hold still until GO, and lift.
 5. On the phone, open the app link in Bluefy, tap Connect, and pick RepCounter.
 
@@ -215,6 +223,7 @@ GPIO 2 is avoided on the Feather because it powers the NeoPixel / STEMMA port.
 | v15 | Watch-side fixes: RAISE minimum 0.50 g, ROW maximum 0.80 g, ROW palm check removed |
 | v16 | PRESS maximum 0.65 g, so extensions no longer count as presses |
 | v17 | Bluetooth (BLE) to the phone app, counting unchanged from v16 |
+| v18 | Hands-free workouts: plan from the app, auto set end, rest countdown, wait-for-lift start, auto next exercise and mode, workout end, set memory for catch-up |
 
 ## Limitations
 
@@ -226,7 +235,7 @@ GPIO 2 is avoided on the Feather because it powers the NeoPixel / STEMMA port.
 
 ## Roadmap
 
-1. **Firmware v18:** the phone sets the watch's mode automatically when you pick an exercise
+1. ~~Firmware v18: the phone sets the watch's mode~~ Done in v18 (whole workout runs hands-free)
 2. Record and add new modes (e.g. single-arm downward extensions, flies, hammer curls as their own signature)
 3. Accounts and cloud sync, then open testing to friends and the waitlist
 4. Vibration motor: buzz at GO, TIRED and when rest is over (each can be turned off)

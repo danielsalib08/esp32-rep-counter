@@ -1,10 +1,14 @@
 // SalibSculpts Rep Counter app v2. Plain JS, no build step.
-// Talks to the watch (rep_counter_v17) over Web Bluetooth. All data is saved on the phone (localStorage).
+// Talks to the watch (rep_counter_v18) over Web Bluetooth. With v18 the app sends the
+// workout plan to the watch and the watch runs the whole workout hands-free. All data is saved on the phone (localStorage).
 "use strict";
 
-// ===== Bluetooth IDs (must match rep_counter_v17.ino) =====
+// ===== Bluetooth IDs (must match rep_counter_v18.ino) =====
 const SVC = "7a1e0001-5e9c-4b8a-9d3f-2c6b8e4f1a01";
-const CHR = "7a1e0002-5e9c-4b8a-9d3f-2c6b8e4f1a01";
+const CHR = "7a1e0002-5e9c-4b8a-9d3f-2c6b8e4f1a01"; // watch -> phone (notify)
+const CMD = "7a1e0003-5e9c-4b8a-9d3f-2c6b8e4f1a01"; // phone -> watch (write), v18+
+const MODE_CODE = { CURL: "C", EXTEND: "X", RAISE: "R", ROW: "W", PRESS: "P" }; // null = "H" (by hand)
+const WATCH_MAX_EX = 15;
 const KEY = "rc2";
 
 const PALETTES = [
@@ -160,34 +164,91 @@ function suggestion(id) {
 }
 
 // ===== watch (Bluetooth) =====
-const W = { device: null, connected: false, live: null, lastKey: null };
+const W = { device: null, connected: false, live: null, lastKey: null, cmd: null, q: Promise.resolve() };
 function parseMsg(text) {
   const p = text.trim().split(","); if (p.length < 9) return null;
-  return { state: p[0], set: +p[1], mode: p[2], reps: +p[3], tired: p[4] === "1", lastRep: +p[5], slow: +p[6], rejected: +p[7], ms: +p[8] };
+  const m = { state: p[0], set: +p[1], mode: p[2], reps: +p[3], tired: p[4] === "1", lastRep: +p[5], slow: +p[6], rejected: +p[7], ms: +p[8] };
+  if (p.length >= 13) { m.ex = +p[9]; m.setInEx = +p[10]; m.restLeft = +p[11]; m.plan = p[12]; } // v18 hands-free fields
+  return m;
+}
+// "LOG,planId,k,ex,reps,slow,restTaken,endMs,nowMs" = one set the watch saved (sent when the app asks with "L")
+function onWatchText(text) {
+  text = text.trim();
+  if (text.startsWith("LOG,")) {
+    const p = text.split(","); const a = S.active;
+    if (a && a.handsFree && p[1] === a.id) logWatchSet({ k: +p[2], ex: +p[3], reps: +p[4], slow: +p[5], rest: +p[6] || null, time: Date.now() - Math.max(0, (+p[8]) - (+p[7])) });
+    return;
+  }
+  if (text.startsWith("LOGEND,")) { const a = S.active; if (a && a.handsFree) { a.synced = Date.now(); save(); render(); } return; }
+  const m = parseMsg(text); if (m) onWatch(m);
+}
+// send lines to the watch, one write each, in order
+function sendCmds(lines) {
+  if (!W.cmd || !W.connected) return Promise.resolve(false);
+  const enc = new TextEncoder();
+  W.q = W.q.then(async () => {
+    for (const l of lines) {
+      const data = enc.encode(l);
+      if (W.cmd.writeValueWithResponse) await W.cmd.writeValueWithResponse(data); else await W.cmd.writeValue(data);
+    }
+    return true;
+  }).catch((err) => { toast("Watch didn't get it: " + err.message); return false; });
+  return W.q;
+}
+function watchName(id) { return exName(id).normalize("NFKD").replace(/[^\x20-\x7E]/g, "").replace(/,/g, " ").slice(0, 21); }
+// the plan as watch commands: P (start), E (numbers) and N (name) per exercise
+function planLines(a) {
+  const list = a.exercises.slice(0, WATCH_MAX_EX);
+  const out = ["P," + list.length + "," + a.id];
+  list.forEach((id, i) => {
+    const e = EXERCISES[id] || {}, t = target(id), w = a.planW && a.planW[i] != null ? a.planW[i] : suggestion(id).weight;
+    const wTxt = w != null ? (String(+w) + u()).slice(0, 7) : "";
+    out.push(["E", i, (e.mode && MODE_CODE[e.mode]) || "H", t.sets, restTarget(id), t.hi, wTxt].join(","));
+    out.push("N," + i + "," + watchName(id));
+  });
+  return out;
+}
+function sendPlan(start) {
+  const a = S.active; if (!a || !W.cmd) return Promise.resolve(false);
+  a.planW = a.exercises.map((id, i) => (a.planW && a.planW[i] != null ? a.planW[i] : suggestion(id).weight));
+  save();
+  return sendCmds(planLines(a).concat(start ? ["G"] : [], a.handsFree ? ["J," + a.cur, "L"] : []));
 }
 async function connectWatch() {
   if (!navigator.bluetooth) { sheet(`<h2>Bluetooth not available</h2><p class="dim">On iPhone, open this page in the free <b>Bluefy</b> app. On Android, use Chrome.</p><button class="btn" data-a="closeSheet">OK</button>`); return; }
   try {
     W.device = await navigator.bluetooth.requestDevice({ filters: [{ services: [SVC] }] });
-    W.device.addEventListener("gattserverdisconnected", () => { W.connected = false; render(); });
+    W.device.addEventListener("gattserverdisconnected", () => { W.connected = false; W.cmd = null; render(); });
     const server = await W.device.gatt.connect();
-    const chr = await (await server.getPrimaryService(SVC)).getCharacteristic(CHR);
-    chr.addEventListener("characteristicvaluechanged", (e) => { const m = parseMsg(new TextDecoder().decode(e.target.value)); if (m) onWatch(m); });
+    const svc = await server.getPrimaryService(SVC);
+    const chr = await svc.getCharacteristic(CHR);
+    try { W.cmd = await svc.getCharacteristic(CMD); } catch (e) { W.cmd = null; } // older firmware: no hands-free
+    chr.addEventListener("characteristicvaluechanged", (e) => onWatchText(new TextDecoder().decode(e.target.value)));
     await chr.startNotifications();
     W.connected = true;
     const first = parseMsg(new TextDecoder().decode(await chr.readValue()));
     if (first) { W.lastKey = first.set + "-" + first.ms; W.live = first; }
-    toast("Watch connected");
+    toast(W.cmd ? "Watch connected" : "Watch connected (flash v18 for hands-free)");
+    // a hands-free workout is running: re-send the plan (keeps the watch's progress) and pull missed sets
+    if (S.active && S.active.handsFree && W.cmd) sendPlan(false);
     render();
   } catch (err) { toast("Couldn't connect: " + err.message); render(); }
 }
-function disconnectWatch() { if (W.device && W.device.gatt.connected) W.device.gatt.disconnect(); W.connected = false; render(); }
+function disconnectWatch() { if (W.device && W.device.gatt.connected) W.device.gatt.disconnect(); W.connected = false; W.cmd = null; render(); }
 
 let pairReps = 0; // setup step: count test reps
 function onWatch(m) {
   const prev = W.live; W.live = m;
   if (S.route === "setup" && m.reps > pairReps) pairReps = m.reps;
   const a = S.active;
+  if (a && a.handsFree && m.plan === a.id) {
+    // the watch runs the workout: follow it, and save each set it finishes
+    if (m.state === "DONE") logWatchSet({ k: m.set - 1, ex: m.ex, reps: m.reps, slow: m.slow, time: Date.now() });
+    else if (m.ex >= 0 && m.ex < a.exercises.length && m.ex !== a.cur) { a.cur = m.ex; save(); }
+    if (m.state === "END" && !a.endAsked) { a.endAsked = true; save(); render(); finishWorkout(); return; }
+    if (["workout", "today"].includes(S.route)) render();
+    return;
+  }
   if (a && m.state === "HOLD") { a.liveStart = Date.now(); }
   if (a && m.state === "DONE") {
     const key = m.set + "-" + m.ms;
@@ -205,7 +266,24 @@ function nextDayIndex() {
 function startWorkout(dayIdx) {
   const sp = curSplit(), d = sp.days[dayIdx];
   S.active = { id: uid(), start: new Date().toISOString(), splitId: sp.id, dayIdx, dayName: d[0], exercises: d[1].slice(), cur: 0, sets: [], restStart: null, warmDone: {} };
-  S.route = "workout"; save(); render();
+  S.route = "workout"; save();
+  if (W.connected && W.cmd) goHandsFree(); else render();
+}
+// hand the workout to the watch: it shows each exercise, counts, rests and moves on by itself
+function goHandsFree() {
+  const a = S.active; if (!a) return;
+  if (!W.connected) { toast("Connect the watch first"); return; }
+  if (!W.cmd) { sheet(`<h2>Update the watch</h2><p class="dim">Hands-free needs firmware <b>rep_counter_v18</b> on the watch. Flash it from the Arduino app, then connect again.</p><button class="btn" data-a="closeSheet">OK</button>`); return; }
+  a.handsFree = true; a.endAsked = false; save();
+  sendPlan(true).then((ok) => { if (ok) toast("Watch is running it. Phone away!"); render(); });
+  render();
+}
+// a set the watch finished (live, or caught up later from its memory)
+function logWatchSet({ k, ex, reps, slow, rest, time }) {
+  const a = S.active; if (!a) return;
+  if (a.sets.some((x) => x.wk === k)) return;           // already have it
+  const id = a.exercises[ex]; if (!id) return;
+  logSet({ ex: id, reps, slow, fromWatch: true, weight: a.planW && a.planW[ex] != null ? a.planW[ex] : suggestion(id).weight, wk: k, time, rest, quiet: true });
 }
 function curEx() { const a = S.active; return a ? a.exercises[a.cur] : null; }
 function needsWarmup(id) {
@@ -219,19 +297,22 @@ function warmups(id) {
   const r = (x) => Math.max(inc(id), Math.round(x / inc(id)) * inc(id));
   return [{ pct: 50, weight: r(sg.weight * 0.5), reps: 8 }, { pct: 75, weight: r(sg.weight * 0.75), reps: 4 }];
 }
-function logSet({ reps, weight, type, slow, fromWatch }) {
-  const a = S.active, id = curEx(); if (!a || !id) return;
-  const w = weight != null ? weight : num(($("#wInput") || {}).value) != null ? num($("#wInput").value) : suggestion(id).weight;
-  const rest = a.restStart ? Math.round((Date.now() - a.restStart) / 1000) : null;
-  const set = { ex: id, weight: w, reps, type: type || "work", slow: slow || 0, rest, time: new Date().toISOString(), failure: null, rir: null, watch: !!fromWatch };
+function logSet({ reps, weight, type, slow, fromWatch, ex, wk, time, rest: restIn, quiet }) {
+  const a = S.active, id = ex || curEx(); if (!a || !id) return;
+  const w = weight != null ? weight : ex ? suggestion(id).weight : num(($("#wInput") || {}).value) != null ? num($("#wInput").value) : suggestion(id).weight;
+  const now = time || Date.now();
+  const rest = restIn != null ? restIn : a.restStart && now > a.restStart ? Math.round((now - a.restStart) / 1000) : null;
+  const set = { ex: id, weight: w, reps, type: type || "work", slow: slow || 0, rest, time: new Date(now).toISOString(), failure: null, rir: null, watch: !!fromWatch };
+  if (wk != null) set.wk = wk;
   const prevBest = Math.max(0, ...workSets(id).map((x) => e1rm(x.weight || 0, x.reps)), ...a.sets.filter((x) => x.ex === id && x.type !== "warmup").map((x) => e1rm(x.weight || 0, x.reps)));
   a.sets.push(set);
+  if (wk != null) a.sets.sort((x, y) => (x.wk != null && y.wk != null ? x.wk - y.wk : x.time < y.time ? -1 : x.time > y.time ? 1 : 0));
   if (w != null) exSet(id).weight = w;
-  a.restStart = Date.now(); a.restBuzzed = false;
+  if (now >= (a.restStart || 0)) { a.restStart = now; a.restBuzzed = !!a.handsFree; } // in hands-free the watch buzzes
   if (set.type !== "warmup" && workSets(id).length + a.sets.filter((x) => x.ex === id && x.type !== "warmup").length > 1 && e1rm(w || 0, reps) > prevBest) { set.pr = true; toast("New PR on " + exName(id) + "!"); }
   save();
   const st = S.profile.style;
-  if (set.type === "work" && (st.hard === "failure" || st.rir)) askFailure(a.sets.length - 1);
+  if (!quiet && set.type === "work" && (st.hard === "failure" || st.rir)) askFailure(a.sets.indexOf(set));
   else render();
 }
 function askFailure(i) {
@@ -251,6 +332,7 @@ function finishWorkout() {
 }
 function saveWorkout(feeling) {
   const a = S.active;
+  if (a.handsFree) sendCmds(["X"]); // watch back to normal mode
   const note = ($("#feelNote") || {}).value || "";
   if (a.sets.length) S.sessions.push({ id: a.id, start: a.start, end: new Date().toISOString(), splitId: a.splitId, dayIdx: a.dayIdx, dayName: a.dayName, sets: a.sets, feeling, note });
   S.lastDone = a.sets.length ? a.id : null;
@@ -456,7 +538,8 @@ function todayView() {
     <div class="grid3"><div class="stat"><span class="label">EXERCISES</span><b>${exs.length}</b></div><div class="stat"><span class="label">HARD SETS</span><b>${sets}</b></div><div class="stat"><span class="label">EST. TIME</span><b>${mins}m</b></div></div>
     <div class="card flush">${list}</div>
     <button class="btn dash" data-a="addToDay" data-v="${idx}">+ Add exercise</button>
-    <button class="btn" data-a="start" data-v="${idx}" ${S.active ? "disabled" : ""}>Start workout</button>`}
+    <button class="btn" data-a="start" data-v="${idx}" ${S.active ? "disabled" : ""}>${W.connected && W.cmd ? "Start hands-free" : "Start workout"}</button>
+    <span class="small dim" style="text-align:center">${W.connected && W.cmd ? "The watch takes it from here: exercise, reps, rest and the next exercise. No touching the phone." : W.connected ? "Flash rep_counter_v18 on the watch to run this hands-free." : "Connect the watch first and it runs the whole workout hands-free."}</span>`}
     ${tabs("today")}`;
 }
 
@@ -470,7 +553,9 @@ function workoutView() {
   const live = W.live && W.connected ? W.live : null;
   const counting = live && ["HOLD", "GO", "REPS", "TIRED"].includes(live.state);
   const reps = live && live.state !== "READY" ? live.reps : 0;
-  const wm = e.mode && live && live.mode !== e.mode;
+  const wm = e.mode && live && live.mode !== e.mode && !a.handsFree;
+  const hf = a.handsFree;
+  const stateTxt = !live ? (hf ? "WATCH NOT CONNECTED" : "WATCH OFF") : ({ REPS: "COUNTING", WAIT: "WAITING FOR YOUR SET", NEXT: "NEXT EXERCISE", END: "WORKOUT DONE" }[live.state] || live.state);
   const segs = Array.from({ length: t.hi }, (_, i) => `<i class="${i < reps ? "on" : ""}"></i>`).join("");
   const warm = needsWarmup(id) ? warmups(id) : [];
   const restSec = a.restStart ? (Date.now() - a.restStart) / 1000 : null, rt = restTarget(id);
@@ -478,14 +563,16 @@ function workoutView() {
   return `<div class="row"><button class="pill" data-a="go" data-v="today">← TODAY</button>${watchPill()}</div>
     <div class="row"><div class="col" style="gap:2px"><span class="label">${esc(a.dayName)} · ${a.cur + 1} OF ${a.exercises.length}</span><h1>${esc(e.name)}</h1></div><button class="pill" data-a="openEx" data-v="${id}" data-ctx="active">INFO</button></div>
     <div class="row" style="gap:6px">${a.exercises.map((x, i) => `<button aria-label="${esc(exName(x))}" data-a="jump" data-v="${i}" style="flex:1;height:6px;border:0;border-radius:3px;padding:0;background:${i === a.cur ? "var(--p)" : a.sets.some((s) => s.ex === x && s.type !== "warmup") ? "var(--text2)" : "var(--line2)"}"></button>`).join("")}</div>
+    ${hf ? `<div class="banner"><span class="label">HANDS-FREE</span><span class="small" style="flex:1">${W.connected ? "The watch is running this workout. Phone away, every set saves itself." : "Watch disconnected. It keeps going on its own. Reconnect after and your sets come back."}</span>${W.connected ? "" : `<button class="btn sm" data-a="connect">Reconnect</button>`}</div>`
+      : W.connected && W.cmd ? `<div class="banner"><span class="label">WATCH</span><span class="small" style="flex:1">Let the watch run the rest of this workout.</span><button class="btn sm" data-a="handsFree">Go hands-free</button></div>` : ""}
     ${wm ? `<div class="banner"><span class="label">WATCH</span><span class="small">Hold the watch button to switch it to <b>${e.mode}</b> mode (it's on ${live.mode}).</span></div>` : ""}
-    ${!e.mode ? `<div class="banner" style="border-color:var(--line2);background:transparent"><span class="label" style="color:var(--dim)">BY HAND</span><span class="small">The watch can't count this one yet. Log reps below.</span></div>` : ""}
+    ${!e.mode ? `<div class="banner" style="border-color:var(--line2);background:transparent"><span class="label" style="color:var(--dim)">BY HAND</span><span class="small">${hf ? "The watch can't count this one yet. Tap the watch button after each set, then fix the reps here later." : "The watch can't count this one yet. Log reps below."}</span></div>` : ""}
     ${needsWarmup(id) && !warm.length ? `<div class="card"><span class="label">Warm-up (new muscle)</span><span class="small">2 light sets first: about 50% of your working weight for 8, then 75% for 4.</span></div>` : ""}
     ${warm.length ? `<div class="card"><span class="label">Warm-up (new muscle)</span>${warm.map((w, i) => `<div class="row"><span>${w.weight} ${u()} × ${w.reps} <span class="dim small">(${w.pct}%)</span></span>${a.warmDone[id + i] ? `<span class="tag ok">DONE</span>` : `<button class="btn sm ghost" data-a="warmDone" data-v="${i}">Done</button>`}</div>`).join("")}</div>` : ""}
     <div class="card" style="align-items:center;gap:4px">
       <div class="row" style="width:100%"><span class="label">SET ${setNo} / ${t.sets}</span><span class="label">GOAL ${t.lo}–${t.hi}${S.profile.style.hard === "failure" ? " · FAILURE" : ""}</span></div>
       <div class="bignum">${reps}</div>
-      <span class="mono small dim">${live ? live.state === "REPS" ? "COUNTING" : live.state : "WATCH OFF"} · ${wVal !== "" ? wVal + " " + u() : "NO WEIGHT SET"}</span>
+      <span class="mono small dim">${stateTxt} · ${wVal !== "" ? wVal + " " + u() : "NO WEIGHT SET"}</span>
       <div class="segs" style="margin-top:10px">${segs}</div>
     </div>
     <div class="grid3">
@@ -498,7 +585,7 @@ function workoutView() {
       <div class="grid2"><label class="field"><span class="label">Weight (${u()})</span><input id="wInput" type="number" inputmode="decimal" value="${wVal}"></label>
       <label class="field"><span class="label">Reps</span><input id="rInput" type="number" inputmode="numeric" value="${reps || t.hi}"></label></div>
       <div class="grid2"><button class="btn" data-a="logManual">Log set</button>${S.profile.style.drop || S.profile.style.restpause ? `<button class="btn ghost" data-a="logManual" data-v="${S.profile.style.drop ? "drop" : "restpause"}">+ ${S.profile.style.drop ? "Drop" : "Rest-pause"} set</button>` : `<button class="btn ghost" data-a="nextEx">Next exercise</button>`}</div>
-      <span class="small dim">With the watch: tap its button, wait for GO, lift. The set saves itself when it ends.</span>
+      <span class="small dim">${hf ? "Sets come in from the watch by themselves. Tap a row below to fix weight or reps." : "With the watch: tap its button, wait for GO, lift. The set saves itself when it ends."}</span>
     </div>
     ${a.restStart ? `<div class="card"><div class="row"><span class="label">Rest</span><span class="label">Target ${fmtTime(rt)}</span></div><div class="rest" id="restClock" style="color:${restSec >= rt ? "var(--ok)" : "var(--text)"}">${fmtTime(restSec)}</div>
       <div class="grid3"><button class="btn sm ghost" data-a="restAdj" data-v="-15">−15s</button><button class="btn sm ghost" data-a="restAdj" data-v="0">Reset</button><button class="btn sm ghost" data-a="restAdj" data-v="15">+15s</button></div>
@@ -728,21 +815,22 @@ document.addEventListener("click", (e) => {
     case "addToDay": { const di = +v; openPicker((id) => { const sp = ensureEditable(); sp.days[di][1].push(id); save(); closeSheet(); render(); }); break; }
     case "swap": {
       const ctx = b.dataset.ctx;
-      if (ctx === "active") { A.exercises[A.cur] = v; }
+      if (ctx === "active") { A.exercises[A.cur] = v; if (A.planW) A.planW[A.cur] = null; if (A.handsFree) sendPlan(false); }
       else { const [, di, ei] = ctx.split(":"); const sp = ensureEditable(); sp.days[+di][1][+ei] = v; }
       save(); closeSheet(); render(); toast("Swapped in " + exName(v)); break;
     }
     case "removeEx": {
       const ctx = b.dataset.ctx;
-      if (ctx === "active") { A.exercises.splice(A.cur, 1); A.cur = clamp(A.cur, 0, A.exercises.length - 1); }
+      if (ctx === "active") { A.exercises.splice(A.cur, 1); if (A.planW) A.planW.splice(A.cur, 1); A.cur = clamp(A.cur, 0, A.exercises.length - 1); if (A.handsFree) sendPlan(false); }
       else { const [, di, ei] = ctx.split(":"); const sp = ensureEditable(); sp.days[+di][1].splice(+ei, 1); }
       save(); closeSheet(); render(); break;
     }
     // workout
-    case "jump": A.cur = +v; save(); render(); break;
-    case "prevEx": A.cur = Math.max(0, A.cur - 1); save(); render(); window.scrollTo(0, 0); break;
-    case "nextEx": if (A.cur < A.exercises.length - 1) { A.cur++; save(); render(); window.scrollTo(0, 0); } else toast("That's the last exercise. Tap Finish when you're done."); break;
-    case "addToActive": openPicker((id) => { A.exercises.splice(A.cur + 1, 0, id); if (A.sets.some((s) => s.ex === curEx())) A.cur++; save(); closeSheet(); render(); }); break;
+    case "jump": A.cur = +v; save(); if (A.handsFree) sendCmds(["J," + A.cur]); render(); break;
+    case "prevEx": A.cur = Math.max(0, A.cur - 1); save(); if (A.handsFree) sendCmds(["J," + A.cur]); render(); window.scrollTo(0, 0); break;
+    case "nextEx": if (A.cur < A.exercises.length - 1) { A.cur++; save(); if (A.handsFree) sendCmds(["J," + A.cur]); render(); window.scrollTo(0, 0); } else toast("That's the last exercise. Tap Finish when you're done."); break;
+    case "addToActive": openPicker((id) => { A.exercises.splice(A.cur + 1, 0, id); if (A.planW) A.planW.splice(A.cur + 1, 0, null); if (A.sets.some((s) => s.ex === curEx())) A.cur++; save(); closeSheet(); if (A.handsFree) sendPlan(false); render(); }); break;
+    case "handsFree": goHandsFree(); break;
     case "warmDone": { const i = +v, w = warmups(curEx())[i]; A.warmDone[curEx() + i] = true; logSet({ reps: w.reps, weight: w.weight, type: "warmup" }); break; }
     case "logManual": { const r = num($("#rInput").value); if (!r) { toast("Enter reps"); break; } logSet({ reps: Math.round(r), weight: num($("#wInput").value), type: v || "work" }); break; }
     case "failure": A.sets[+b.dataset.i].failure = v === "yes"; save(); if (!S.profile.style.rir) { closeSheet(); render(); } else b.parentElement.innerHTML = `<span class="small ok">Saved</span>`; break;
@@ -799,7 +887,7 @@ document.addEventListener("click", (e) => {
 });
 
 // for testing without the watch: fakeWatch("REPS,1,CURL,3,0,1.40,5,0,1000")
-window.fakeWatch = (t) => { W.connected = true; onWatch(parseMsg(t)); };
+window.fakeWatch = (t) => { W.connected = true; onWatchText(t); };
 window.__S = () => S;
 
 if (!S.route) S.route = "today";
